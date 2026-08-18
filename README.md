@@ -1,4 +1,4 @@
-# lorikeet-security-agent-exporter
+Lory Node Agent 
 
 ![Version](https://img.shields.io/badge/version-0.2.0a2-blueviolet)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
