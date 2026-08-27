@@ -44,7 +44,7 @@ lk-exporter = "lk_exporter.cli:main"
 
 [project.urls]
 Homepage = "https://lorikeetsecurity.com"
-Repository = "https://github.com/Lorikeet-Security/lorikeet-security-agent-exporter"
+Repository = "https://github.com/Lorikeet-Security/lorikeet-security-agent"
 
 [tool.setuptools.packages.find]
 where = ["."]
