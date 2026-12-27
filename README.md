@@ -8,22 +8,22 @@
 
 A lightweight, scope-gated host posture exporter for the **Lorikeet Security** platform.
 
-Deploy `lk-exporter` on internal hosts to continuously collect patch state, installed software, open ports/services, and npm supply-chain exposure, normalize findings into a single schema, and ship them over an outbound-only TLS channel—or expose them over MCP stdio to **Lory AI** / Claude Desktop.
+Deploy `lk-exporter` on internal hosts to continuously collect patch state, installed software, open ports/services, and npm supply-chain exposure, normalize findings into a single schema, and ship them over an outbound-only TLS channel, or expose them over MCP stdio to **Lory AI** / Claude Desktop.
 
 ---
 
 ## Features
 
-- **Scope-gated by default** — Every target is checked against an explicit IP/CIDR/hostname allowlist before any collector runs.
-- **Modular collectors**:
-  - `discovery` — Local listening ports, service fingerprinting, port churn, plus npm manifest crawl (`OSV` CVE lookup + version-aware malicious-package detection).
-  - `patch` — OS name, package manager, pending updates, and CVE mapping, routed to `/v1/patch` (with automatic fallback to `/v1/findings` on `404`).
-  - `inventory` — Installed packages, running services, and OS/configuration drift.
-  - `posture` — Patch-compliance rollup built on `patch` and `inventory` findings from the same cycle.
-- **Remediation tracking** — Fingerprinted findings are tracked in `state_dir` (`LK_STATE_DIR`, `<config_dir>/.lk_state`, or `~/.lk_state`) and auto-closed after `auto_close_grace_cycles` absent cycles.
-- **MCP stdio server** — Exposes 8 collection, scope, and mesh tools over stdio JSON-RPC (`lk-exporter mcp` or `lk-exporter run --agent-mode`).
-- **Multi-agent mesh** — Optional `ThreadingHTTPServer` coordinator (`coordinator_port`) with `peer_secret` bearer auth and `https://` peer pulling (`peer_tls_verify` supported).
-- **HMAC-signed webhooks & standalone JSON** — Fire per-cycle alerts above `severity_threshold`, or omit `platform_url` to stream NDJSON to stdout.
+- **Scope-gated by default:** Every target is checked against an explicit IP/CIDR/hostname allowlist before any collector runs.
+- **Modular collectors:**
+  - `discovery`: Local listening ports, service fingerprinting, port churn, plus npm manifest crawl (`OSV` CVE lookup + version-aware malicious-package detection).
+  - `patch`: OS name, package manager, pending updates, and CVE mapping, routed to `/v1/patch` (with automatic fallback to `/v1/findings` on `404`).
+  - `inventory`: Installed packages, running services, and OS/configuration drift.
+  - `posture`: Patch-compliance rollup built on `patch` and `inventory` findings from the same cycle.
+- **Remediation tracking:** Fingerprinted findings are tracked in `state_dir` (`LK_STATE_DIR`, `<config_dir>/.lk_state`, or `~/.lk_state`) and auto-closed after `auto_close_grace_cycles` absent cycles.
+- **MCP stdio server:** Exposes 8 collection, scope, and mesh tools over stdio JSON-RPC (`lk-exporter mcp` or `lk-exporter run --agent-mode`).
+- **Multi-agent mesh:** Optional `ThreadingHTTPServer` coordinator (`coordinator_port`) with `peer_secret` bearer auth and `https://` peer pulling (`peer_tls_verify` supported).
+- **HMAC-signed webhooks & standalone JSON:** Fire per-cycle alerts above `severity_threshold`, or omit `platform_url` to stream NDJSON to stdout.
 
 ---
 
@@ -129,23 +129,23 @@ Environment variables override values in `config.yaml`.
 
 | Setting | Env Var | Default | Description |
 | ------- | ------- | ------- | ----------- |
-| `scope` | — | *(required)* | Authorized IP addresses, CIDRs, or hostnames |
-| `agent_id` | — | auto UUID | Stable agent identifier (persisted in `state_dir/agent.json`) |
+| `scope` | - | *(required)* | Authorized IP addresses, CIDRs, or hostnames |
+| `agent_id` | - | auto UUID | Stable agent identifier (persisted in `state_dir/agent.json`) |
 | `state_dir` | `LK_STATE_DIR` | `<config_dir>/.lk_state` | Directory for finding state and `agent.json` |
 | `platform_url` | `LK_PLATFORM_URL` | `""` | Base ingest URL (`/v1/patch` and `/v1/findings`); omit for stdout JSON |
 | `license_key` | `LK_LICENSE_KEY` | `""` | Platform license key (`lk_lic_...`, required when `platform_url` is set) |
 | `agent_token` | `LK_AGENT_TOKEN` | `""` | Platform agent token (`lk_agent_...`, required when `platform_url` is set) |
 | `interval` | `LK_INTERVAL` | `6h` | Cadence (`continuous`, `30m`, `6h`, `24h`, etc.) |
-| `modules` | — | all 4 | Enabled collectors: `discovery`, `patch`, `inventory`, `posture` |
+| `modules` | - | all 4 | Enabled collectors: `discovery`, `patch`, `inventory`, `posture` |
 | `concurrency` | `LK_CONCURRENCY` | `16` | Max parallel operations per cycle |
 | `log_level` | `LK_LOG_LEVEL` | `info` | `info`, `debug`, `warn`, `error` |
 | `coordinator_port` | `LK_COORDINATOR_PORT` | disabled | Bind port for peer coordinator HTTP API |
 | `peer_secret` | `LK_PEER_SECRET` | `""` | Shared Bearer token for coordinator/peer auth |
-| `peer_tls_verify` | — | `true` | Verify TLS certificates when pulling from `https://` peers |
-| `peers` | — | `[]` | List of `https://` peer coordinator URLs |
-| `auto_close_enabled` | — | `true` | Auto-close findings absent for `auto_close_grace_cycles` |
-| `auto_close_grace_cycles` | — | `2` | Absent cycles required before auto-close |
-| `webhooks` | — | `[]` | List of `{url, severity_threshold, secret}` alert targets |
+| `peer_tls_verify` | - | `true` | Verify TLS certificates when pulling from `https://` peers |
+| `peers` | - | `[]` | List of `https://` peer coordinator URLs |
+| `auto_close_enabled` | - | `true` | Auto-close findings absent for `auto_close_grace_cycles` |
+| `auto_close_grace_cycles` | - | `2` | Absent cycles required before auto-close |
+| `webhooks` | - | `[]` | List of `{url, severity_threshold, secret}` alert targets |
 
 ---
 
@@ -240,12 +240,12 @@ CMD ["run", "--config", "/app/config.yaml"]
 
 > **Authorized use only.** Deploy `lk-exporter` only on networks you own or are contractually authorized to assess.
 
-- **Hard scope gate** — Out-of-scope targets are rejected before collection.
-- **Outbound-only** — The exporter initiates all platform connections over TLS; the platform never connects inbound.
-- **Secrets via env** — Pass `LK_LICENSE_KEY`, `LK_AGENT_TOKEN`, `LK_PEER_SECRET`, and `LK_WEBHOOK_SECRET` via environment variables or a secret manager rather than committing them to config files.
+- **Hard scope gate:** Out-of-scope targets are rejected before collection.
+- **Outbound-only:** The exporter initiates all platform connections over TLS; the platform never connects inbound.
+- **Secrets via env:** Pass `LK_LICENSE_KEY`, `LK_AGENT_TOKEN`, `LK_PEER_SECRET`, and `LK_WEBHOOK_SECRET` via environment variables or a secret manager rather than committing them to config files.
 
 ---
 
 ## License
 
-MIT License — Copyright (c) Lorikeet Corp (operating as Lorikeet Security). See [LICENSE](LICENSE). Hosted platform ingest and license keys (`lk_lic_...`) are separate commercial offerings.
+MIT License. Copyright (c) Lorikeet Corp (operating as Lorikeet Security). See [LICENSE](LICENSE). Hosted platform ingest and license keys (`lk_lic_...`) are separate commercial offerings.
