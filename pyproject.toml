@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lorikeet-security-agent-exporter"
-version = "0.2.0a2"
+version = "0.2.0"
 description = "Agentic internal-network exporter for the Lorikeet Security platform"
 readme = "README.md"
 license = { text = "MIT" }
@@ -12,7 +12,7 @@ requires-python = ">=3.11"
 authors = [{ name = "Lorikeet Security", email = "security@lorikeetsecurity.com" }]
 keywords = ["security", "vulnerability", "exporter", "agent", "posture"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Information Technology",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",

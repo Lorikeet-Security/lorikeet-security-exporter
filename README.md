@@ -1,9 +1,9 @@
 # Lorikeet Security Exporter
 
 [![CI](https://github.com/Lorikeet-Security/lorikeet-security-exporter/actions/workflows/ci.yml/badge.svg)](https://github.com/Lorikeet-Security/lorikeet-security-exporter/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-0.2.0a2-blueviolet)
+![Version](https://img.shields.io/badge/version-0.2.0-blueviolet)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
-![Status](https://img.shields.io/badge/status-alpha-orange)
+![Status](https://img.shields.io/badge/status-stable-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 A lightweight, scope-gated host posture exporter for the **Lorikeet Security** platform.
