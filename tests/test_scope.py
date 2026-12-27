@@ -1,6 +1,5 @@
 """Tests for the scope enforcer - the hard gate ahead of every collector."""
 
-import pytest
 from lk_exporter.scope import ScopeEnforcer
 
 

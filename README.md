@@ -200,8 +200,8 @@ Deploy only on networks you own or are **contractually engaged** to test. Unauth
 ### Recommended: virtual environment (all platforms)
 
 ```bash
-git clone https://github.com/Lorikeet-Security/lorikeet-security-agent.git
-cd lorikeet-security-agent
+git clone https://github.com/Lorikeet-Security/lorikeet-security-exporter.git
+cd lorikeet-security-exporter
 
 python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
@@ -217,7 +217,7 @@ Editable installs (`-e`) mean local code changes take effect immediately without
 Copy the repository to the host by other means (scp, USB, shared volume, etc.), then install from the local directory:
 
 ```bash
-cd lorikeet-security-agent
+cd lorikeet-security-exporter
 python -m venv .venv
 source .venv/bin/activate
 pip install -e .
@@ -226,7 +226,7 @@ pip install -e .
 The `lk-exporter` command is then available inside the activated venv. To run it without activating each time, call the venv binary directly:
 
 ```bash
-/path/to/lorikeet-security-agent/.venv/bin/lk-exporter run
+/path/to/lorikeet-security-exporter/.venv/bin/lk-exporter run
 ```
 
 ### System-wide install (not recommended on managed systems)
@@ -238,7 +238,7 @@ Some Linux distributions (Arch, Debian 12+, Ubuntu 23.04+) enforce [PEP 668](htt
 pip install -e . --break-system-packages
 
 # From GitHub (latest main)
-pip install git+https://github.com/Lorikeet-Security/lorikeet-security-agent.git --break-system-packages
+pip install git+https://github.com/Lorikeet-Security/lorikeet-security-exporter.git --break-system-packages
 ```
 
 All methods register the `lk-exporter` console entry point on your `PATH`.
@@ -467,14 +467,14 @@ CMD ["run"]
 ```
 
 ```bash
-docker build -t lorikeet-security-agent .
+docker build -t lorikeet-security-exporter .
 
 docker run -d \
   -v $(pwd)/config.yaml:/app/config.yaml:ro \
   -v lk-state:/app/.lk_state \
   -e LK_LICENSE_KEY=lk_lic_... \
   -e LK_AGENT_TOKEN=lk_agent_... \
-  lorikeet-security-agent
+  lorikeet-security-exporter
 ```
 
 ### Claude Desktop (MCP)

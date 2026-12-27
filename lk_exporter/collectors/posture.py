@@ -16,28 +16,36 @@ import socket
 from collections import defaultdict
 
 from lk_exporter.collectors.base import BaseCollector
-from lk_exporter.collectors.patch import PatchCollector
 from lk_exporter.collectors.inventory import InventoryCollector
+from lk_exporter.collectors.patch import PatchCollector
 from lk_exporter.schema import Finding, Target
 
 
 class PostureCollector(BaseCollector):
     name = "posture"
 
-    def collect(self, targets: list[str] | None = None) -> list[Finding]:
+    def collect(
+        self,
+        targets: list[str] | None = None,
+        prior_findings: list[Finding] | None = None,
+    ) -> list[Finding]:
         local_ip = self._local_ip()
         if not self.scope.is_in_scope(local_ip):
             self.log.warning("Local host %s not in scope; skipping posture", local_ip)
             return []
 
-        # Run sub-collectors and aggregate
-        patch_col = PatchCollector(self.scope, self.concurrency, self.agent_id)
-        patch_findings = patch_col.collect(targets)
+        if prior_findings is not None:
+            all_findings = [
+                f for f in prior_findings if f.module in ("patch", "inventory")
+            ]
+        else:
+            patch_col = PatchCollector(self.scope, self.concurrency, self.agent_id)
+            patch_findings = patch_col.collect(targets)
 
-        inv_col = InventoryCollector(self.scope, self.concurrency, self.agent_id)
-        inv_findings = inv_col.collect(targets)
+            inv_col = InventoryCollector(self.scope, self.concurrency, self.agent_id)
+            inv_findings = inv_col.collect(targets)
 
-        all_findings = patch_findings + inv_findings
+            all_findings = patch_findings + inv_findings
 
         return self._rollup(local_ip, all_findings)
 
@@ -69,13 +77,10 @@ class PostureCollector(BaseCollector):
             if f.category == "pending-updates"
         )
 
-        has_eol = any(f.category == "eol-os" for f in sub_findings)
-        has_vuln_pkgs = any(f.category == "missing-patch" for f in sub_findings)
-
-        if by_severity.get("critical", 0) > 0 or has_eol:
+        if by_severity.get("critical", 0) > 0:
             posture_severity = "critical"
             posture_label = "Critical"
-        elif by_severity.get("high", 0) > 0 or has_vuln_pkgs:
+        elif by_severity.get("high", 0) > 0:
             posture_severity = "high"
             posture_label = "Poor"
         elif by_severity.get("medium", 0) > 0 or pending_count > 10:
@@ -94,8 +99,6 @@ class PostureCollector(BaseCollector):
             evidence={
                 "severity_counts": dict(by_severity),
                 "pending_updates": pending_count,
-                "eol_os": has_eol,
-                "vulnerable_packages": has_vuln_pkgs,
                 "critical_findings": critical_items[:10],
                 "total_sub_findings": len(sub_findings),
             },

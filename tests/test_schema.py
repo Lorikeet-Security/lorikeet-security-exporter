@@ -2,9 +2,8 @@
 
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 
-import pytest
 from lk_exporter.schema import Finding, Target
 
 

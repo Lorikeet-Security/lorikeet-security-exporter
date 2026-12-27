@@ -25,14 +25,15 @@ Endpoints exposed by the coordinator server:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
 import socket
 import ssl
 import threading
-from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.error import URLError
@@ -48,6 +49,7 @@ _PULL_TIMEOUT_S = 10.0
 _FAILURE_ESCALATE_AFTER = 3
 
 # State written by the scheduler after each cycle; read by server handlers
+_shared_lock = threading.Lock()
 _shared: dict[str, Any] = {
     "agent_id": "",
     "peer_secret": None,
@@ -65,18 +67,19 @@ _shared: dict[str, Any] = {
 
 def _generate_self_signed_cert(cert_path: Path, key_path: Path) -> str:
     """Generate a self-signed TLS cert/key pair. Returns the SHA-256 fingerprint."""
+    import datetime as dt
+
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
     from cryptography.x509.oid import NameOID
-    import datetime as dt
 
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
     hostname = socket.gethostname()
     try:
         local_ip = socket.gethostbyname(hostname)
-    except Exception:
+    except OSError:
         local_ip = "127.0.0.1"
 
     subject = issuer = x509.Name([
@@ -97,8 +100,8 @@ def _generate_self_signed_cert(cert_path: Path, key_path: Path) -> str:
         .issuer_name(issuer)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(dt.datetime.now(dt.timezone.utc))
-        .not_valid_after(dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=3650))
+        .not_valid_before(dt.datetime.now(dt.UTC))
+        .not_valid_after(dt.datetime.now(dt.UTC) + dt.timedelta(days=3650))
         .add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .sign(key, hashes.SHA256())
@@ -151,37 +154,51 @@ def ensure_tls_cert(
 # HTTP(S) server
 # ---------------------------------------------------------------------------
 
+class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+
 class _Handler(BaseHTTPRequestHandler):
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+    def log_message(self, format: str, *args: Any) -> None:
         log.debug("coordinator: " + format, *args)
 
     def _auth_ok(self) -> bool:
-        secret = _shared.get("peer_secret")
+        with _shared_lock:
+            secret = _shared.get("peer_secret")
         if not secret:
             return True
-        return self.headers.get("Authorization", "") == f"Bearer {secret}"
+        auth = self.headers.get("Authorization", "")
+        return hmac.compare_digest(auth, f"Bearer {secret}")
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         if not self._auth_ok():
             self._reply(401, {"error": "unauthorized"})
             return
 
+        with _shared_lock:
+            agent_id = _shared["agent_id"]
+            cycle_count = _shared["cycle_count"]
+            last_cycle_at = _shared["last_cycle_at"]
+            last_findings = list(_shared["last_findings"])
+            discovered_hosts = list(_shared["discovered_hosts"])
+            tls_fingerprint = _shared.get("tls_fingerprint")
+
         if self.path == f"{_API_PREFIX}/status":
             self._reply(200, {
-                "agent_id": _shared["agent_id"],
-                "cycle_count": _shared["cycle_count"],
-                "last_cycle_at": _shared["last_cycle_at"],
-                "open_findings": len(_shared["last_findings"]),
-                "discovered_hosts": len(_shared["discovered_hosts"]),
-                "tls_fingerprint": _shared.get("tls_fingerprint"),
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "agent_id": agent_id,
+                "cycle_count": cycle_count,
+                "last_cycle_at": last_cycle_at,
+                "open_findings": len(last_findings),
+                "discovered_hosts": len(discovered_hosts),
+                "tls_fingerprint": tls_fingerprint,
+                "timestamp": datetime.now(UTC).isoformat(),
             })
         elif self.path == f"{_API_PREFIX}/findings":
             self._reply(200, {
-                "agent_id": _shared["agent_id"],
-                "last_cycle_at": _shared["last_cycle_at"],
-                "findings": _shared["last_findings"],
-                "discovered_hosts": _shared["discovered_hosts"],
+                "agent_id": agent_id,
+                "last_cycle_at": last_cycle_at,
+                "findings": last_findings,
+                "discovered_hosts": discovered_hosts,
             })
         else:
             self._reply(404, {"error": "not found"})
@@ -210,20 +227,21 @@ class CoordinatorServer:
         key_path: Path | None = None,
     ) -> None:
         self.port = port
-        self._server: HTTPServer | None = None
+        self._server: ThreadingHTTPServer | None = None
 
         cert, key, fingerprint = ensure_tls_cert(state_dir, cert_path, key_path)
         self._cert = cert
         self._key  = key
         self.tls_fingerprint = fingerprint
-        _shared["tls_fingerprint"] = fingerprint
+        with _shared_lock:
+            _shared["tls_fingerprint"] = fingerprint
 
     def start(self) -> None:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(certfile=str(self._cert), keyfile=str(self._key))
 
-        self._server = HTTPServer(("0.0.0.0", self.port), _Handler)
+        self._server = _DaemonThreadingHTTPServer(("0.0.0.0", self.port), _Handler)
         self._server.socket = ctx.wrap_socket(self._server.socket, server_side=True)
 
         t = threading.Thread(
@@ -340,7 +358,7 @@ class PeerClient:
         except URLError as exc:
             self._record_failure(peer_url, endpoint, f"unreachable: {exc}")
             return None
-        except Exception as exc:
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
             self._record_failure(peer_url, endpoint, f"error: {exc}")
             return None
 
@@ -374,9 +392,10 @@ def update_state(
     discovered_hosts: list[str],
     cycle_count: int = 0,
 ) -> None:
-    _shared["agent_id"]         = agent_id
-    _shared["peer_secret"]      = peer_secret
-    _shared["last_findings"]    = findings
-    _shared["discovered_hosts"] = discovered_hosts
-    _shared["cycle_count"]      = cycle_count
-    _shared["last_cycle_at"]    = datetime.now(timezone.utc).isoformat()
+    with _shared_lock:
+        _shared["agent_id"]         = agent_id
+        _shared["peer_secret"]      = peer_secret
+        _shared["last_findings"]    = list(findings)
+        _shared["discovered_hosts"] = list(discovered_hosts)
+        _shared["cycle_count"]      = cycle_count
+        _shared["last_cycle_at"]    = datetime.now(UTC).isoformat()

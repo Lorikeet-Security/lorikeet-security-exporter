@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import sys
-from pathlib import Path
 
 import click
 from rich.console import Console
@@ -34,6 +33,8 @@ def _setup_logging(level: str, verbose: bool = False) -> None:
 def _test_config_cb(ctx: click.Context, param: click.Parameter, value: bool) -> None:
     if not value or ctx.resilient_parsing:
         return
+    import yaml
+
     from lk_exporter.config import load
     from lk_exporter.scope import ScopeEnforcer
     from lk_exporter.transport import PlatformTransport
@@ -44,7 +45,7 @@ def _test_config_cb(ctx: click.Context, param: click.Parameter, value: bool) -> 
 
     try:
         cfg = load(config_path)
-    except Exception as exc:
+    except (OSError, yaml.YAMLError, ValueError, TypeError, KeyError) as exc:
         console.print(f"[red]✗[/red] Failed to load config: {exc}")
         ctx.exit(1)
         return
@@ -97,8 +98,8 @@ def main() -> None:
     """Internal-network reconnaissance and continuous security posture assessment.
 
     lk-exporter is the on-premises agent for the Lorikeet Security platform. It
-    runs security collectors (port scanners, TLS checkers, CVE matchers, DNS
-    auditors, and more) against a scoped list of internal hosts and IPs,
+    runs security posture collectors (discovery, patch, inventory, posture,
+    and supply chain) against a scoped list of internal hosts and IPs,
     fingerprints findings over time so noise doesn't repeat, and ships new or
     changed findings to the Lorikeet Security platform — or to stdout if you are
     running standalone.
@@ -130,7 +131,7 @@ def main() -> None:
       scope                 List of CIDRs, single IPs, or hostnames to scan.
                             Example: ["10.0.0.0/8", "192.168.1.50", "corp.internal"]
       modules               List of collectors to enable.
-                            Example: ["port_scan", "tls", "cve", "dns"]
+                            Example: ["discovery", "patch", "inventory", "posture"]
 
     \b
     Optional fields:
@@ -279,9 +280,9 @@ def run(once: bool, config_path: str, with_mcp: bool, verbose: bool) -> None:
     1   Fatal error — config invalid, platform unreachable, scope empty.
     """
     from lk_exporter.config import load
+    from lk_exporter.scheduler import Scheduler
     from lk_exporter.scope import ScopeEnforcer
     from lk_exporter.transport import PlatformTransport, StdoutTransport
-    from lk_exporter.scheduler import Scheduler
 
     cfg = load(config_path)
     _setup_logging(cfg.log_level, verbose=verbose)
@@ -368,7 +369,10 @@ def run(once: bool, config_path: str, with_mcp: bool, verbose: bool) -> None:
     state_store = None
     if cfg.auto_close_enabled:
         from lk_exporter.state_store import StateStore
-        state_store = StateStore(grace_cycles=cfg.auto_close_grace_cycles)
+        state_store = StateStore(
+            grace_cycles=cfg.auto_close_grace_cycles,
+            state_dir=cfg.state_dir,
+        )
         log.info("Auto-close enabled (grace: %d cycles)", cfg.auto_close_grace_cycles)
 
     # -- Webhook dispatcher --
@@ -396,12 +400,12 @@ def run(once: bool, config_path: str, with_mcp: bool, verbose: bool) -> None:
     # -- Coordinator server --
     if cfg.coordinator_port:
         from pathlib import Path as _Path
+
         from lk_exporter.coordinator import CoordinatorServer, update_state
-        from lk_exporter.config import STATE_DIR
         update_state(cfg.agent_id, cfg.peer_secret, [], [], 0)
         coord_server = CoordinatorServer(
             cfg.coordinator_port,
-            state_dir=_Path(STATE_DIR),
+            state_dir=cfg.state_dir,
             cert_path=_Path(cfg.coordinator_tls_cert) if cfg.coordinator_tls_cert else None,
             key_path=_Path(cfg.coordinator_tls_key)  if cfg.coordinator_tls_key  else None,
         )
@@ -423,23 +427,12 @@ def run(once: bool, config_path: str, with_mcp: bool, verbose: bool) -> None:
 
     if with_mcp:
         import threading
+
         from lk_exporter.mcp import server as mcp_server
         mcp_server.init(cfg, scope, transport, scheduler)
         t = threading.Thread(target=mcp_server.serve, daemon=True, name="mcp-stdio")
         t.start()
         log.info("MCP server started on stdio")
-
-        if cfg.using_platform():
-            from lk_exporter.mcp.relay import ToolRelay
-            relay = ToolRelay(
-                platform_url=cfg.platform_url,  # type: ignore[arg-type]
-                agent_token=cfg.agent_token,     # type: ignore[arg-type]
-                license_key=cfg.license_key,     # type: ignore[arg-type]
-                agent_id=cfg.agent_id,
-                scope_enforcer=scope,
-            )
-            relay.start()
-            console.print("[green]●[/green]  Lory tool relay active — polling for pentest tool calls")
 
     if once:
         scheduler.run_once()
@@ -595,12 +588,14 @@ def mcp(config_path: str) -> None:
     ──────────────────────────────────────────────────────────────────────────
     TOOLS EXPOSED TO THE MCP CLIENT
     ──────────────────────────────────────────────────────────────────────────
-    run_collection    Trigger a full collection cycle (all enabled modules).
-    run_module        Run a single named module against the current scope.
-    get_findings      Return open findings (filter by severity/module/asset).
-    validate_scope    Check whether a given host/IP is inside scope.
-    get_agent_status  Return agent ID, version, last-cycle time, finding count.
-    list_modules      List available collector modules and their status.
+    trigger_collection   Trigger an on-demand collection cycle (optional modules).
+    get_findings         Return findings from the most recent cycle (filterable).
+    get_status           Return agent ID, scope, modules, and last-cycle summary.
+    validate_scope       Check whether a given host, IP, or CIDR is in scope.
+    list_scope           List configured scope networks and hostnames.
+    list_peers           Return health and status of configured peer agents.
+    get_peer_findings    Pull findings and discovered hosts from peer agents.
+    get_closed_findings  Return findings auto-closed by the remediation loop.
 
     \b
     ──────────────────────────────────────────────────────────────────────────
@@ -640,8 +635,8 @@ def mcp(config_path: str) -> None:
     \b
       lk-exporter run --agent-mode --config /path/to/config.yaml
     \b
-    Lory connects over the platform relay (not direct stdio), so --agent-mode
-    is preferred over bare `mcp` for Lory-managed agents.
+    Both `mcp` and `run --agent-mode` expose the MCP server over stdio for
+    host posture queries; `--agent-mode` also runs the background collection loop.
 
     \b
     ──────────────────────────────────────────────────────────────────────────
@@ -665,18 +660,19 @@ def mcp(config_path: str) -> None:
        for scheduled collection — out-of-scope requests are rejected.
     """
     from lk_exporter.config import load
+    from lk_exporter.mcp import server as mcp_server
+    from lk_exporter.scheduler import Scheduler
     from lk_exporter.scope import ScopeEnforcer
     from lk_exporter.transport import PlatformTransport, StdoutTransport
-    from lk_exporter.scheduler import Scheduler
-    from lk_exporter.mcp import server as mcp_server
 
     cfg = load(config_path)
     _setup_logging(cfg.log_level)
+    log = logging.getLogger("lk_exporter.cli")
 
     errors = cfg.validate()
     if errors:
         for e in errors:
-            logging.error("Config error: %s", e)
+            log.error("Config error: %s", e)
         sys.exit(1)
 
     scope = ScopeEnforcer(cfg.scope)

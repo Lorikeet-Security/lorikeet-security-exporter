@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import TYPE_CHECKING
 
 import httpx
@@ -24,13 +25,17 @@ _FINDINGS_PATH = "/v1/findings"
 _PATCH_PATH = "/v1/patch"
 _BATCH_SIZE = 100
 _TIMEOUT = 30.0
+_MAX_RETRIES = 3
+_BACKOFF_BASE = 0.5
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 
 # Categories emitted by a module other than `patch` that still belong to patch
 # management rather than the generic finding queue.
 _PATCH_CATEGORIES = frozenset({"patch-compliance-rollup"})
 
 
-def is_patch_finding(finding: "Finding") -> bool:
+def is_patch_finding(finding: Finding) -> bool:
     """True if this finding belongs on the platform's Patch Management page.
 
     The patch module's own output plus the posture collector's patch-compliance
@@ -100,7 +105,7 @@ class PlatformTransport:
         self._validated = True
         log.info("License key validated successfully")
 
-    def send(self, findings: list["Finding"]) -> int:
+    def send(self, findings: list[Finding]) -> int:
         """Ship findings to the platform. Returns count of accepted findings.
 
         Patch-management findings are routed to /v1/patch, which upserts host
@@ -143,7 +148,7 @@ class PlatformTransport:
     def _post(
         self,
         url: str,
-        findings: list["Finding"],
+        findings: list[Finding],
         label: str,
         batch_size: int = _BATCH_SIZE,
         fallback_url: str | None = None,
@@ -160,17 +165,44 @@ class PlatformTransport:
         for i in range(0, len(findings), batch_size):
             batch = findings[i : i + batch_size]
             payload = json.dumps([f.to_dict() for f in batch])
-            try:
-                with httpx.Client(timeout=_TIMEOUT) as client:
-                    resp = client.post(url, content=payload, headers=self._headers())
-            except httpx.RequestError as exc:
-                log.error("Failed to send %s batch %d: %s", label, i // batch_size, exc)
+            batch_idx = i // batch_size
+
+            resp = self._post_with_retry(url, payload, label, batch_idx)
+            if resp is None:
                 continue
 
+            if resp.status_code in _REDIRECT_STATUS_CODES or getattr(resp, "is_redirect", False):
+                headers = getattr(resp, "headers", {})
+                location = headers.get("location", "?") if hasattr(headers, "get") else "?"
+                raise TransportError(
+                    f"Platform redirected {url} -> {location} "
+                    f"(HTTP {resp.status_code}). The ingest path has moved; update "
+                    f"platform_url in your config to the new base URL."
+                )
+            if resp.status_code == 401:
+                self._validated = False
+                raise LicenseError(
+                    "Platform rejected findings: unauthorized (check agent_token / license_key)"
+                )
+            if resp.status_code == 403:
+                self._validated = False
+                raise LicenseError(
+                    "Platform rejected findings: forbidden (license key expired or revoked)"
+                )
+
             if resp.status_code in (200, 201, 202, 207):
-                data = resp.json()
+                try:
+                    data = resp.json()
+                    if not isinstance(data, dict):
+                        data = {}
+                except (ValueError, json.JSONDecodeError):
+                    log.warning(
+                        "Platform returned non-JSON %d response for %s batch %d",
+                        resp.status_code, label, batch_idx,
+                    )
+                    data = {}
                 accepted = data.get("accepted", len(batch))
-                skipped  = data.get("skipped", 0)
+                skipped = data.get("skipped", 0)
                 total_accepted += accepted
                 if label == "patch":
                     log.info(
@@ -182,10 +214,10 @@ class PlatformTransport:
                 elif skipped:
                     log.info(
                         "Batch %d: %d accepted, %d already known",
-                        i // batch_size, accepted, skipped,
+                        batch_idx, accepted, skipped,
                     )
                 else:
-                    log.debug("Batch %d: %d/%d accepted", i // batch_size, accepted, len(batch))
+                    log.debug("Batch %d: %d/%d accepted", batch_idx, accepted, len(batch))
             elif resp.status_code == 404 and fallback_url:
                 if self._patch_supported:
                     log.warning(
@@ -198,10 +230,41 @@ class PlatformTransport:
             else:
                 log.error(
                     "%s batch %d rejected: HTTP %d %s",
-                    label.capitalize(), i // batch_size, resp.status_code, resp.text[:200],
+                    label.capitalize(), batch_idx, resp.status_code, resp.text[:200],
                 )
 
         return total_accepted
+
+    def _post_with_retry(
+        self, url: str, payload: str, label: str, batch_idx: int
+    ) -> httpx.Response | None:
+        """POST a single batch with exponential backoff on transient failures."""
+        for attempt in range(_MAX_RETRIES):
+            try:
+                with httpx.Client(timeout=_TIMEOUT) as client:
+                    resp = client.post(url, content=payload, headers=self._headers())
+            except httpx.RequestError as exc:
+                if attempt < _MAX_RETRIES - 1:
+                    delay = _BACKOFF_BASE * (2**attempt)
+                    log.warning(
+                        "Transient error sending %s batch %d (%s); retrying in %.1fs",
+                        label, batch_idx, exc, delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                log.error("Failed to send %s batch %d after %d attempts: %s", label, batch_idx, _MAX_RETRIES, exc)
+                return None
+
+            if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < _MAX_RETRIES - 1:
+                delay = _BACKOFF_BASE * (2**attempt)
+                log.warning(
+                    "%s batch %d got HTTP %d; retrying in %.1fs",
+                    label.capitalize(), batch_idx, resp.status_code, delay,
+                )
+                time.sleep(delay)
+                continue
+            return resp
+        return None
 
 
 class StdoutTransport:
@@ -213,7 +276,7 @@ class StdoutTransport:
     def validate(self) -> None:
         log.info("Standalone mode: no platform configured, findings will be printed to stdout")
 
-    def send(self, findings: list["Finding"]) -> int:
+    def send(self, findings: list[Finding]) -> int:
         for f in findings:
             print(json.dumps(f.to_dict(), indent=2))
         return len(findings)

@@ -33,7 +33,6 @@ from typing import Any
 from lk_exporter.collectors.base import BaseCollector
 from lk_exporter.schema import Finding, Target
 
-
 # Payload caps. The platform is told when a list was cut short so it can refuse
 # to treat a partial list as a complete snapshot — silently truncating used to
 # make the platform mark every package past the cap as "patched" each cycle,
@@ -205,7 +204,7 @@ class PatchCollector(BaseCollector):
         return f"{system} {platform.release()}".strip()
 
     def _last_index_refresh(self, manager: str) -> str | None:
-        from datetime import datetime
+        from datetime import UTC, datetime
 
         candidates = {
             "apt": "/var/cache/apt/pkgcache.bin",
@@ -219,7 +218,7 @@ class PatchCollector(BaseCollector):
         if not path:
             return None
         try:
-            return datetime.fromtimestamp(os.path.getmtime(path)).isoformat()
+            return datetime.fromtimestamp(os.path.getmtime(path), tz=UTC).isoformat()
         except OSError:
             return None
 

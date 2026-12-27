@@ -7,10 +7,9 @@ to JSON for platform ingest.
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field, asdict
-from datetime import datetime, timezone
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal
-
 
 Severity = Literal["critical", "high", "medium", "low", "info"]
 State = Literal["open", "closed", "suppressed"]
@@ -18,7 +17,7 @@ Module = Literal["discovery", "patch", "inventory", "posture", "supply_chain"]
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 @dataclass

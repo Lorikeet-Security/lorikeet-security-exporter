@@ -6,6 +6,7 @@ Remote inventory requires credentialed collectors (Phase 2).
 
 from __future__ import annotations
 
+import importlib.util
 import platform
 import re
 import shutil
@@ -13,11 +14,7 @@ import socket
 import subprocess
 from typing import Any
 
-try:
-    import psutil
-    _HAS_PSUTIL = True
-except ImportError:
-    _HAS_PSUTIL = False
+_HAS_PSUTIL = importlib.util.find_spec("psutil") is not None
 
 from lk_exporter.collectors.base import BaseCollector
 from lk_exporter.schema import Finding, Target

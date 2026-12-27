@@ -17,14 +17,16 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
+import threading
+from datetime import UTC, datetime
 from typing import Any
-from urllib.error import URLError
-from urllib.request import Request, urlopen
 
 from mcp.server.fastmcp import FastMCP
 
 log = logging.getLogger("lk_exporter.mcp")
+
+_state_lock = threading.Lock()
+_collection_lock = threading.Lock()
 
 # Global state shared between MCP tool handlers and any running scheduler
 _state: dict[str, Any] = {
@@ -62,28 +64,38 @@ def trigger_collection(modules: list[str] | None = None) -> str:
     Returns:
         JSON summary of the collection results.
     """
-    if _state["scheduler"] is None:
+    with _state_lock:
+        scheduler = _state["scheduler"]
+        config = _state["config"]
+        prev_cycle = _state["cycle_count"]
+
+    if scheduler is None or config is None:
         return json.dumps({"error": "Agent not initialized. Start the agent first with lk-exporter run."})
 
-    scheduler = _state["scheduler"]
-    config = _state["config"]
-
-    original_modules = config.modules
     if modules:
         valid = {"discovery", "patch", "inventory", "posture"}
         bad = [m for m in modules if m not in valid]
         if bad:
             return json.dumps({"error": f"Unknown modules: {bad}. Valid: {sorted(valid)}"})
-        config.modules = modules
 
-    try:
-        findings = scheduler.run_once()
-    finally:
-        config.modules = original_modules
+    with _collection_lock:
+        original_modules = config.modules
+        if modules:
+            config.modules = modules
+        try:
+            findings = scheduler.run_once()
+        finally:
+            config.modules = original_modules
 
-    _state["last_findings"] = [f.to_dict() for f in findings]
-    _state["last_cycle_at"] = datetime.now(timezone.utc).isoformat()
-    _state["cycle_count"] += 1
+    with _state_lock:
+        if _state["cycle_count"] == prev_cycle:
+            _state["last_findings"] = [
+                f.to_dict() if hasattr(f, "to_dict") else f for f in findings
+            ]
+            _state["last_cycle_at"] = datetime.now(UTC).isoformat()
+            _state["cycle_count"] += 1
+        cycle_count = _state["cycle_count"]
+        completed_at = _state["last_cycle_at"]
 
     severity_counts: dict[str, int] = {}
     for f in findings:
@@ -91,10 +103,10 @@ def trigger_collection(modules: list[str] | None = None) -> str:
 
     return json.dumps({
         "status": "complete",
-        "cycle": _state["cycle_count"],
+        "cycle": cycle_count,
         "findings_total": len(findings),
         "severity_counts": severity_counts,
-        "completed_at": _state["last_cycle_at"],
+        "completed_at": completed_at,
     }, indent=2)
 
 
@@ -114,7 +126,9 @@ def get_findings(
     Returns:
         JSON array of findings matching the filters.
     """
-    findings = _state["last_findings"]
+    with _state_lock:
+        findings = list(_state["last_findings"])
+        last_cycle_at = _state["last_cycle_at"]
 
     if severity:
         findings = [f for f in findings if f.get("severity") == severity]
@@ -126,7 +140,7 @@ def get_findings(
 
     return json.dumps({
         "count": len(findings),
-        "last_cycle_at": _state["last_cycle_at"],
+        "last_cycle_at": last_cycle_at,
         "findings": findings,
     }, indent=2)
 
@@ -138,13 +152,17 @@ def get_status() -> str:
     Includes agent ID, scope summary, enabled modules, last collection time,
     and finding counts from the most recent cycle.
     """
-    config = _state["config"]
+    with _state_lock:
+        config = _state["config"]
+        last_findings = list(_state["last_findings"])
+        cycle_count = _state["cycle_count"]
+        last_cycle_at = _state["last_cycle_at"]
 
     if config is None:
         return json.dumps({"status": "not_initialized"})
 
     severity_counts: dict[str, int] = {}
-    for f in _state["last_findings"]:
+    for f in last_findings:
         sev = f.get("severity", "unknown")
         severity_counts[sev] = severity_counts.get(sev, 0) + 1
 
@@ -155,9 +173,9 @@ def get_status() -> str:
         "modules": config.modules,
         "interval": config.interval,
         "platform_connected": config.using_platform(),
-        "cycle_count": _state["cycle_count"],
-        "last_cycle_at": _state["last_cycle_at"],
-        "last_findings_count": len(_state["last_findings"]),
+        "cycle_count": cycle_count,
+        "last_cycle_at": last_cycle_at,
+        "last_findings_count": len(last_findings),
         "last_severity_counts": severity_counts,
     }, indent=2)
 
@@ -220,16 +238,21 @@ def list_peers() -> str:
         agent_id, cycle_count, last_cycle_at, open_findings,
         discovered_hosts, and an error key if the peer is unreachable.
     """
-    config = _state.get("config")
+    with _state_lock:
+        config = _state.get("config")
     if not config or not getattr(config, "peers", None):
         return json.dumps({"peers": [], "message": "No peers configured"})
 
     try:
         from lk_exporter.coordinator import PeerClient
-        client = PeerClient(config.peers, peer_secret=getattr(config, "peer_secret", None))
+        client = PeerClient(
+            config.peers,
+            peer_secret=getattr(config, "peer_secret", None),
+            tls_verify=bool(getattr(config, "peer_tls_verify", False)),
+        )
         statuses = client.statuses()
         return json.dumps({"peers": statuses}, indent=2)
-    except Exception as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         return json.dumps({"error": str(exc)})
 
 
@@ -243,17 +266,32 @@ def get_peer_findings(peer_url: str | None = None) -> str:
     Returns:
         JSON with findings list, discovered_hosts list, and per-peer summary.
     """
-    config = _state.get("config")
+    with _state_lock:
+        config = _state.get("config")
     if not config or not getattr(config, "peers", None):
         return json.dumps({"findings": [], "discovered_hosts": [], "message": "No peers configured"})
 
+    if peer_url is not None:
+        normalized = peer_url.rstrip("/")
+        allowed = {p.rstrip("/") for p in config.peers}
+        if normalized not in allowed:
+            return json.dumps({
+                "error": f"Unknown peer_url {peer_url!r}. Must be one of configured peers.",
+            })
+        peers = [peer_url]
+    else:
+        peers = config.peers
+
     try:
         from lk_exporter.coordinator import PeerClient
-        peers = [peer_url] if peer_url else config.peers
-        client = PeerClient(peers, peer_secret=getattr(config, "peer_secret", None))
+        client = PeerClient(
+            peers,
+            peer_secret=getattr(config, "peer_secret", None),
+            tls_verify=bool(getattr(config, "peer_tls_verify", False)),
+        )
         data = client.pull_all()
         return json.dumps(data, indent=2)
-    except Exception as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         return json.dumps({"error": str(exc)})
 
 
@@ -268,12 +306,15 @@ def get_closed_findings(limit: int = 50) -> str:
         JSON with a list of closed finding entries and summary counts.
     """
     try:
-        from lk_exporter.state_store import StateStore, _FINDINGS_FILE
-        if not _FINDINGS_FILE.exists():
+        from lk_exporter.state_store import _FINDINGS_FILE
+        with _state_lock:
+            config = _state.get("config")
+        state_dir = getattr(config, "state_dir", None) if config else None
+        findings_file = (state_dir / "finding_state.json") if state_dir else _FINDINGS_FILE
+        if not findings_file.exists():
             return json.dumps({"closed": [], "message": "No state file found — agent may not have run yet"})
 
-        import json as _json
-        entries = _json.loads(_FINDINGS_FILE.read_text())
+        entries = json.loads(findings_file.read_text())
         closed = [
             {**v, "fingerprint": k}
             for k, v in entries.items()
@@ -285,16 +326,26 @@ def get_closed_findings(limit: int = 50) -> str:
             "open_count": sum(1 for v in entries.values() if v.get("state") == "open"),
             "closed": closed[:limit],
         }, indent=2)
-    except Exception as exc:
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         return json.dumps({"error": str(exc)})
+
+
+def update_cycle_state(findings: list[Any], cycle_count: int) -> None:
+    """Update MCP state when a collection cycle completes."""
+    serialized = [f.to_dict() if hasattr(f, "to_dict") else f for f in findings]
+    with _state_lock:
+        _state["last_findings"] = serialized
+        _state["last_cycle_at"] = datetime.now(UTC).isoformat()
+        _state["cycle_count"] = cycle_count
 
 
 def init(config: Any, scope: Any, transport: Any, scheduler: Any) -> None:
     """Wire the MCP server to the running agent components."""
-    _state["config"] = config
-    _state["scope"] = scope
-    _state["transport"] = transport
-    _state["scheduler"] = scheduler
+    with _state_lock:
+        _state["config"] = config
+        _state["scope"] = scope
+        _state["transport"] = transport
+        _state["scheduler"] = scheduler
 
 
 def serve() -> None:

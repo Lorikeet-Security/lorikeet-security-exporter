@@ -6,20 +6,13 @@ If nmap is present on PATH it is used for richer service fingerprints.
 
 from __future__ import annotations
 
-import ipaddress
-import shutil
+import concurrent.futures
 import socket
 import subprocess
-import concurrent.futures
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
 
 from lk_exporter.collectors.base import BaseCollector
 from lk_exporter.schema import Finding, Target
-
-if TYPE_CHECKING:
-    from lk_exporter.scope import ScopeEnforcer
-
 
 COMMON_PORTS: list[int] = [
     21, 22, 23, 25, 53, 80, 110, 135, 139, 143,
@@ -60,7 +53,11 @@ class DiscoveryCollector(BaseCollector):
 
         # Supply chain checks run as part of discovery (local-host analysis).
         from lk_exporter.collectors.supply_chain import SupplyChainCollector
-        sc = SupplyChainCollector(scope=self.scope, concurrency=self.concurrency)
+        sc = SupplyChainCollector(
+            scope=self.scope,
+            concurrency=self.concurrency,
+            agent_id=self.agent_id,
+        )
         sc_findings = sc.collect()
         self.log.info("Discovery/supply-chain: %d findings", len(sc_findings))
         findings.extend(sc_findings)
@@ -91,10 +88,10 @@ class DiscoveryCollector(BaseCollector):
         try:
             result = subprocess.run(
                 ["ping", "-c", "1", "-W", "1", ip],
-                capture_output=True, timeout=3,
+                capture_output=True, timeout=3, check=False,
             )
             return result.returncode == 0
-        except Exception:
+        except (subprocess.SubprocessError, OSError):
             return False
 
     def _tcp_ping(self, ip: str) -> bool:

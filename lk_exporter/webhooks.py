@@ -12,7 +12,7 @@ import hmac
 import json
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -40,7 +40,7 @@ class WebhookDispatcher:
     def __init__(self, targets: list[WebhookTarget]) -> None:
         self.targets = targets
 
-    def dispatch(self, findings: list["Finding"], event: str = "findings.alert") -> None:
+    def dispatch(self, findings: list[Finding], event: str = "findings.alert") -> None:
         """Send matching findings to all configured webhook targets."""
         if not self.targets or not findings:
             return
@@ -49,7 +49,7 @@ class WebhookDispatcher:
             if matching:
                 _send(target, matching, event)
 
-    def dispatch_closed(self, closed: list["Finding"]) -> None:
+    def dispatch_closed(self, closed: list[Finding]) -> None:
         """Notify webhooks of auto-closed findings (threshold: info, so all get through)."""
         if not self.targets or not closed:
             return
@@ -64,11 +64,11 @@ def _meets_threshold(severity: str, threshold: str) -> bool:
         return False
 
 
-def _send(target: WebhookTarget, findings: list["Finding"], event: str) -> None:
+def _send(target: WebhookTarget, findings: list[Finding], event: str) -> None:
     payload = json.dumps(
         {
             "event": event,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "count": len(findings),
             "findings": [f.to_dict() for f in findings],
         },
@@ -92,5 +92,5 @@ def _send(target: WebhookTarget, findings: list["Finding"], event: str) -> None:
             )
     except URLError as exc:
         log.error("Webhook to %s failed: %s", target.url, exc)
-    except Exception as exc:
+    except (OSError, ValueError) as exc:
         log.error("Webhook to %s unexpected error: %s", target.url, exc)

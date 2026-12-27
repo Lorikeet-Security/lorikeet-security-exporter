@@ -1,11 +1,7 @@
 """Tests for config loading and validation."""
 
-import os
 import textwrap
 from pathlib import Path
-
-import pytest
-import yaml
 
 from lk_exporter.config import Config, load
 

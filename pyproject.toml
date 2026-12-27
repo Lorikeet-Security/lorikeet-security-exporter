@@ -10,7 +10,7 @@ readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 authors = [{ name = "Lorikeet Security", email = "security@lorikeetsecurity.com" }]
-keywords = ["security", "pentest", "vulnerability", "exporter", "agent"]
+keywords = ["security", "vulnerability", "exporter", "agent", "posture"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Information Technology",
@@ -44,7 +44,7 @@ lk-exporter = "lk_exporter.cli:main"
 
 [project.urls]
 Homepage = "https://lorikeetsecurity.com"
-Repository = "https://github.com/Lorikeet-Security/lorikeet-security-agent"
+Repository = "https://github.com/Lorikeet-Security/lorikeet-security-exporter"
 
 [tool.setuptools.packages.find]
 where = ["."]

@@ -39,13 +39,13 @@ console = Console()
 class Scheduler:
     def __init__(
         self,
-        config: "Config",
-        scope: "ScopeEnforcer",
-        transport: "PlatformTransport | StdoutTransport",
+        config: Config,
+        scope: ScopeEnforcer,
+        transport: PlatformTransport | StdoutTransport,
         verbose: bool = False,
-        state_store: "StateStore | None" = None,
-        webhook_dispatcher: "WebhookDispatcher | None" = None,
-        peer_client: "PeerClient | None" = None,
+        state_store: StateStore | None = None,
+        webhook_dispatcher: WebhookDispatcher | None = None,
+        peer_client: PeerClient | None = None,
     ) -> None:
         self.config = config
         self.scope = scope
@@ -77,11 +77,16 @@ class Scheduler:
             except Exception:
                 log.exception("Peer pull failed; continuing without peer data")
 
-        # -- 2. Run collectors --
-        for module_name in self.config.modules:
-            if module_name == "posture":
-                continue  # posture runs last
+        discovered_hosts: list[str] | None = (
+            list(dict.fromkeys(peer_hosts)) if peer_hosts else None
+        )
 
+        # -- 2. Run collectors (discovery first, posture last) --
+        ordered_modules = (
+            (["discovery"] if "discovery" in self.config.modules else [])
+            + [m for m in self.config.modules if m not in ("discovery", "posture")]
+        )
+        for module_name in ordered_modules:
             try:
                 collector = get_collector(
                     module_name,
@@ -94,12 +99,11 @@ class Scheduler:
                 all_findings.extend(findings)
 
                 if module_name == "discovery":
-                    discovered_hosts = list({
+                    local_hosts = [
                         f.target.host for f in findings if f.category == "live-host"
-                    })
+                    ]
                     # Merge peer-discovered hosts so downstream collectors benefit
-                    if peer_hosts:
-                        discovered_hosts = list(dict.fromkeys(discovered_hosts + peer_hosts))
+                    discovered_hosts = list(dict.fromkeys(local_hosts + peer_hosts))
                     log.info("Discovery: %d live hosts (%d from peers)", len(discovered_hosts), len(peer_hosts))
 
             except Exception:
@@ -113,7 +117,9 @@ class Scheduler:
                     concurrency=self.config.concurrency,
                     agent_id=self.config.agent_id,
                 )
-                all_findings.extend(posture.collect(discovered_hosts))
+                all_findings.extend(
+                    posture.collect(discovered_hosts, prior_findings=all_findings)  # type: ignore[call-arg]
+                )
             except Exception:
                 log.exception("Posture collector failed")
 
@@ -165,7 +171,7 @@ class Scheduler:
             except Exception:
                 log.exception("Webhook dispatch failed")
 
-        # -- 6. Update coordinator shared state --
+        # -- 6. Update coordinator & MCP shared state --
         try:
             from lk_exporter import coordinator as _coord
             _coord.update_state(
@@ -175,8 +181,14 @@ class Scheduler:
                 discovered_hosts=discovered_hosts or [],
                 cycle_count=self._cycle,
             )
-        except Exception:
-            log.debug("Coordinator state update skipped")
+        except (ImportError, RuntimeError, OSError) as exc:
+            log.debug("Coordinator state update skipped: %s", exc)
+
+        try:
+            from lk_exporter.mcp import server as _mcp_server
+            _mcp_server.update_cycle_state(all_findings, self._cycle)
+        except (ImportError, RuntimeError, OSError) as exc:
+            log.debug("MCP state update skipped: %s", exc)
 
         return all_findings
 

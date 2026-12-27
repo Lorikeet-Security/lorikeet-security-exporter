@@ -14,14 +14,14 @@ if TYPE_CHECKING:
 class BaseCollector(ABC):
     name: str = "base"
 
-    def __init__(self, scope: "ScopeEnforcer", concurrency: int = 16, agent_id: str = "") -> None:
+    def __init__(self, scope: ScopeEnforcer, concurrency: int = 16, agent_id: str = "") -> None:
         self.scope = scope
         self.concurrency = concurrency
         self.agent_id = agent_id
         self.log = logging.getLogger(f"lk_exporter.collectors.{self.name}")
 
     @abstractmethod
-    def collect(self, targets: list[str] | None = None) -> list["Finding"]:
+    def collect(self, targets: list[str] | None = None) -> list[Finding]:
         """Run a collection cycle and return normalized findings.
 
         Args:
@@ -30,6 +30,6 @@ class BaseCollector(ABC):
         """
         ...
 
-    def _stamp(self, finding: "Finding") -> "Finding":
+    def _stamp(self, finding: Finding) -> Finding:
         finding.agent_id = self.agent_id
         return finding

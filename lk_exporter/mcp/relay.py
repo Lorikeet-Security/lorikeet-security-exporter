@@ -15,7 +15,6 @@ import socket
 import ssl
 import subprocess
 import threading
-import time
 from typing import Any
 
 import httpx
@@ -74,7 +73,7 @@ class ToolRelay:
         while not self._stop.is_set():
             try:
                 got_work = self._poll_once()
-            except Exception as exc:
+            except (httpx.HTTPError, ValueError, OSError) as exc:
                 log.warning("Relay poll error: %s", exc)
                 got_work = False
             wait = _BUSY_INTERVAL if got_work else _POLL_INTERVAL
@@ -107,7 +106,7 @@ class ToolRelay:
             log.info("relay: executing %s (call %s)", tool_name, call_id[:8])
             try:
                 result_text, is_error = self._dispatch(tool_name, args)
-            except Exception as exc:
+            except (OSError, ValueError, subprocess.SubprocessError, httpx.HTTPError) as exc:
                 result_text = f"Relay internal error: {exc}"
                 is_error    = True
             self._post_result(call_id, result_text, is_error)
@@ -123,7 +122,7 @@ class ToolRelay:
                 resp = client.post(url, json=body, headers=self._headers())
             if resp.status_code != 200:
                 log.warning("tool-result HTTP %d for call %s", resp.status_code, call_id[:8])
-        except Exception as exc:
+        except (httpx.HTTPError, OSError) as exc:
             log.error("Failed to post result for call %s: %s", call_id[:8], exc)
 
     # ── Auth ─────────────────────────────────────────────────────────────────
@@ -173,7 +172,9 @@ class ToolRelay:
 
         cmd = ["nmap", "-sn", "--host-timeout", f"{timeout_s}s", "-oG", "-"] + targets
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s + 15)
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout_s + 15, check=False,
+            )
         except FileNotFoundError:
             return "nmap not found — install nmap for host discovery", True
         except subprocess.TimeoutExpired:
@@ -194,12 +195,12 @@ class ToolRelay:
     def _scan_host(self, args: dict) -> tuple[str, bool]:
         """Port + service scan via nmap."""
         host = str(args.get("host", "")).strip()
-        if not host:
-            return "host is required", True
+        if not host or host.startswith("-"):
+            return "host is required and must not start with '-'", True
         if not self._in_scope(host):
             return f"Host {host!r} is outside the configured scope", True
 
-        ports = str(args.get("ports", "top1000"))
+        ports = str(args.get("ports", "top1000")).strip()
         svc   = bool(args.get("service_detection", True))
 
         port_flags: list[str]
@@ -210,15 +211,17 @@ class ToolRelay:
         elif ports == "all":
             port_flags = ["-p-"]
         else:
+            if not all(c in "0123456789,-" for c in ports) or ports.startswith("-"):
+                return f"Invalid port specification: {ports!r}", True
             port_flags = ["-p", ports]
 
-        cmd = ["nmap"] + port_flags
+        cmd = ["nmap", *port_flags]
         if svc:
             cmd += ["-sV", "--version-intensity", "5"]
-        cmd += ["-oG", "-", "--host-timeout", "60s", host]
+        cmd += ["-oG", "-", "--host-timeout", "60s", "--", host]
 
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=90, check=False)
             out = result.stdout[:8000] or result.stderr[:2000]
             return out, False
         except FileNotFoundError:
@@ -249,12 +252,12 @@ class ToolRelay:
             try:
                 raw    = conn.recv(2048)
                 banner = raw.decode("utf-8", errors="replace").strip()
-            except socket.timeout:
+            except TimeoutError:
                 banner = "(no banner within timeout)"
             finally:
                 conn.close()
             return json.dumps({"host": host, "port": port, "tls": use_tls, "banner": banner}, indent=2), False
-        except (socket.error, OSError, ssl.SSLError) as exc:
+        except (OSError, ssl.SSLError) as exc:
             return f"Connection to {host}:{port} failed: {exc}", True
 
     def _check_web_endpoint(self, args: dict) -> tuple[str, bool]:
@@ -265,6 +268,8 @@ class ToolRelay:
         use_tls        = bool(args.get("use_tls", False))
         follow         = bool(args.get("follow_redirects", True))
         extra_headers  = dict(args.get("extra_headers") or {})
+
+        tls_verify     = bool(args.get("tls_verify", True))
 
         if not host:
             return "host is required", True
@@ -280,7 +285,7 @@ class ToolRelay:
             "permissions-policy",
         ]
         try:
-            with httpx.Client(verify=False, follow_redirects=follow, timeout=15) as client:
+            with httpx.Client(verify=tls_verify, follow_redirects=follow, timeout=15) as client:
                 resp = client.get(url, headers=extra_headers)
             return json.dumps({
                 "url":                      url,
@@ -292,7 +297,7 @@ class ToolRelay:
                 "redirect_history":         [str(r.url) for r in resp.history],
                 "body_snippet":             resp.text[:500],
             }, indent=2), False
-        except Exception as exc:
+        except (httpx.HTTPError, OSError, ValueError) as exc:
             return f"HTTP probe to {url} failed: {exc}", True
 
     def _run_nmap_script(self, args: dict) -> tuple[str, bool]:
@@ -301,20 +306,23 @@ class ToolRelay:
         port   = int(args.get("port", 0))
         script = str(args.get("script", "")).strip()
 
-        if not host or not script:
-            return "host and script are required", True
+        if not host or not script or host.startswith("-"):
+            return "valid host and script are required", True
+        if not (0 <= port <= 65535):
+            return "port must be between 0 and 65535", True
         if not self._in_scope(host):
             return f"Host {host!r} is outside the configured scope", True
 
-        requested = {s.strip() for s in script.split(",")}
+        requested = {s.strip() for s in script.split(",") if s.strip()}
         blocked   = requested - _SAFE_NSE_SCRIPTS
-        if blocked:
+        if not requested or blocked:
             return f"Script(s) not in the safe allowlist: {sorted(blocked)}", True
 
-        cmd = ["nmap", f"-p{port}", f"--script={script}", "-oN", "-",
-               "--host-timeout", "30s", host]
+        safe_scripts = ",".join(sorted(requested))
+        cmd = ["nmap", f"-p{port}", f"--script={safe_scripts}", "-oN", "-",
+               "--host-timeout", "30s", "--", host]
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=45, check=False)
             return result.stdout[:6000] or result.stderr[:2000], False
         except FileNotFoundError:
             return "nmap not found", True
@@ -326,6 +334,8 @@ class ToolRelay:
         hostname = str(args.get("hostname", "")).strip()
         if not hostname:
             return "hostname is required", True
+        if not self._in_scope(hostname):
+            return f"Host {hostname!r} is outside the configured scope", True
 
         try:
             records = socket.getaddrinfo(hostname, None)

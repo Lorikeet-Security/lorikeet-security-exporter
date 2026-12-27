@@ -18,7 +18,6 @@ from urllib.parse import urlparse
 
 import yaml
 
-
 _ENV_VARS = {
     "platform_url": "LK_PLATFORM_URL",
     "license_key": "LK_LICENSE_KEY",
@@ -35,9 +34,29 @@ _ENV_VARS = {
 _INTERVAL_RE = re.compile(r"^(\d+)(s|m|h|d)$")
 _LICENSE_RE = re.compile(r"^lk_lic_[0-9a-f]{32}$")
 _TOKEN_RE = re.compile(r"^lk_agent_[0-9a-f]{32}$")
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*"
+    r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$"
+)
 
 STATE_DIR = Path(".lk_state")
 AGENT_STATE_FILE = STATE_DIR / "agent.json"
+
+
+def resolve_state_dir(config_path: str | Path | None = None) -> Path:
+    """Resolve the persistent state directory consistently.
+
+    Priority:
+      1. ``LK_STATE_DIR`` environment variable (if set)
+      2. ``<config_dir>/.lk_state`` when a config path is provided
+      3. ``~/.lk_state`` otherwise
+    """
+    env_dir = os.environ.get("LK_STATE_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    if config_path is not None:
+        return Path(config_path).expanduser().resolve().parent / ".lk_state"
+    return Path.home() / ".lk_state"
 
 
 @dataclass
@@ -76,6 +95,9 @@ class Config:
 
     # Webhooks
     webhooks: list[WebhookConfig] = field(default_factory=list)
+
+    # Resolved state directory
+    state_dir: Path = field(default_factory=resolve_state_dir)
 
     # Parsed scope networks (populated by load())
     _networks: list[Any] = field(default_factory=list, repr=False)
@@ -156,19 +178,33 @@ class Config:
             errors.append("scope must contain at least one CIDR range or hostname")
 
         for entry in self.scope:
+            cleaned = entry.strip() if isinstance(entry, str) else ""
+            if not cleaned:
+                errors.append(f"Scope entry {entry!r} must not be empty")
+                continue
+            if "/" in cleaned:
+                try:
+                    ipaddress.ip_network(cleaned, strict=False)
+                except ValueError:
+                    errors.append(f"Invalid CIDR in scope: {entry!r}")
+                continue
             try:
-                ipaddress.ip_network(entry, strict=False)
+                ipaddress.ip_address(cleaned)
+                continue
             except ValueError:
-                pass  # single hostname – allowed
+                pass
+            if not _HOSTNAME_RE.match(cleaned) or all(part.isdigit() for part in cleaned.split(".")):
+                errors.append(
+                    f"Invalid scope entry (must be IP, CIDR, or valid hostname): {entry!r}"
+                )
 
         valid_modules = {"discovery", "patch", "inventory", "posture"}
         for mod in self.modules:
             if mod not in valid_modules:
                 errors.append(f"Unknown module: {mod!r}")
 
-        if self.coordinator_port is not None:
-            if not (1 <= self.coordinator_port <= 65535):
-                errors.append("coordinator_port must be between 1 and 65535")
+        if self.coordinator_port is not None and not (1 <= self.coordinator_port <= 65535):
+            errors.append("coordinator_port must be between 1 and 65535")
 
         errors.extend(self._peer_errors())
 
@@ -196,8 +232,8 @@ class Config:
         if self.concurrency < 1:
             errors.append("concurrency must be >= 1")
 
-        if self.log_level not in ("debug", "info", "warn", "error"):
-            errors.append("log_level must be one of: debug, info, warn, error")
+        if self.log_level not in ("debug", "info", "warn", "warning", "error"):
+            errors.append("log_level must be one of: debug, info, warn, warning, error")
 
         try:
             self.interval_seconds()
@@ -217,23 +253,26 @@ def _resolve_env(value: Any) -> str | Any:
     return value
 
 
-def _load_agent_id(pinned: str | None) -> str:
+def _load_agent_id(pinned: str | None, state_dir: Path | None = None) -> str:
     if pinned:
         return pinned
-    if AGENT_STATE_FILE.exists():
+    target_dir = state_dir or resolve_state_dir()
+    state_file = target_dir / "agent.json"
+    if state_file.exists():
         try:
-            data = json.loads(AGENT_STATE_FILE.read_text())
+            data = json.loads(state_file.read_text())
             return data["agent_id"]
-        except Exception:
+        except (OSError, json.JSONDecodeError, KeyError, TypeError):
             pass
     new_id = str(uuid.uuid4())
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    AGENT_STATE_FILE.write_text(json.dumps({"agent_id": new_id}))
+    target_dir.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(json.dumps({"agent_id": new_id}))
     return new_id
 
 
 def load(config_path: str | Path = "config.yaml") -> Config:
     path = Path(config_path)
+    state_dir = resolve_state_dir(path)
     raw: dict[str, Any] = {}
 
     if path.exists():
@@ -279,7 +318,7 @@ def load(config_path: str | Path = "config.yaml") -> Config:
         modules=modules,
         concurrency=concurrency,
         log_level=str(get("log_level", "info")).lower(),
-        agent_id=_load_agent_id(raw.get("agent_id")),
+        agent_id=_load_agent_id(raw.get("agent_id"), state_dir=state_dir),
         peers=peers,
         coordinator_port=coordinator_port,
         peer_secret=get("peer_secret") or None,
@@ -289,6 +328,7 @@ def load(config_path: str | Path = "config.yaml") -> Config:
         auto_close_enabled=bool(raw.get("auto_close_enabled", True)),
         auto_close_grace_cycles=int(raw.get("auto_close_grace_cycles", 2)),
         webhooks=webhooks,
+        state_dir=state_dir,
     )
 
     return cfg

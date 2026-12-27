@@ -20,8 +20,8 @@ import socket
 import subprocess
 from pathlib import Path
 from typing import Any
-from urllib.request import Request, urlopen
 from urllib.error import URLError
+from urllib.request import Request, urlopen
 
 from lk_exporter.collectors.base import BaseCollector
 from lk_exporter.schema import Finding, Target
@@ -58,43 +58,69 @@ _OSV_TIMEOUT_S = 20
 # ---------------------------------------------------------------------------
 # Known-malicious packages
 # Curated from public incident reports (npm security advisories, Socket.dev,
-# GitHub Security Lab, Phylum). Keyed by package name; value is a short
-# description of the incident.
+# GitHub Security Lab, Phylum). Keyed by package name; value is
+# (affected_versions_or_None, incident_description).
+# When affected_versions is a set, only those exact versions are flagged so
+# legitimate packages with a single compromised release do not false-positive.
+# When affected_versions is None, the package name itself is malicious/typosquat.
 # ---------------------------------------------------------------------------
 
-_KNOWN_MALICIOUS: dict[str, str] = {
-    # Dependency confusion / namespace squatting
-    "ua-parser-js":        "CVE-2021-41265: crypto-miner / RAT injected in 0.7.29, 0.8.0, 1.0.0",
-    "coa":                 "Hijacked release chain; malicious 2.0.3/2.0.4 published Nov 2021",
-    "rc":                  "Hijacked release chain; malicious 1.2.9 published Nov 2021",
-    "event-source-polyfill": "Malicious code injected 2022-12; crypto-miner payload",
-    "colors":              "Author-sabotaged 1.4.44-liberty-2; infinite loop DoS Jan 2022",
-    "faker":               "Author-sabotaged 6.6.6; intentionally broken Jan 2022",
-    "node-ipc":            "Author-sabotaged 10.1.1–10.1.3; geopolitical wiper Mar 2022",
-    "peacenotwar":         "Wiper payload embedded via node-ipc Mar 2022",
-    "styled-components":   "Typosquat of legitimate package; exfiltrates env vars",
-    "flatmap-stream":      "Supply chain attack via event-stream; Bitcoin wallet theft 2018",
-    "event-stream":        "Malicious maintainer added flatmap-stream dependency 2018",
-    "eslint-scope":        "Compromised npm account; token-stealing payload 2018",
-    "crossenv":            "Typosquat of cross-env; installed crypto-miner",
-    "crossvar":            "Typosquat of cross-var; malicious payload",
-    "loadyaml":            "Typosquat of js-yaml; remote code execution",
-    "mongoosse":           "Typosquat of mongoose; data exfiltration",
-    "babelcli":            "Typosquat of babel-cli; crypto-miner",
-    "discordjs":           "Typosquat of discord.js; token stealer",
-    "discord.js-selfbot-v13": "Known RAT/token stealer for Discord bots",
-    "loglib":              "Typosquat of log4js; data exfiltration Feb 2023",
-    "axios-proxy":         "Typosquat of axios; HTTP traffic interception",
-    "jest-runner-eslint-each": "Typosquat; credential harvester 2023",
-    "foreach":             "Dependency confusion attack against PayPal 2021",
-    "anoa-cli":            "Malicious CLI exfiltrating SSH keys",
-    "sheinv":              "Crypto-stealer published 2022",
-    "@0xengine/xmlrpc":    "Supply chain compromise; crypto-miner May 2024",
-    "pdf-to-office":       "Malware dropper disguised as productivity tool 2024",
-    "ethers-mew":          "Typosquat of ethers; private key exfiltration",
-    "ethereumjs-tx2":      "Typosquat of ethereumjs-tx; key stealer",
-    "nodemailer-js":       "Typosquat of nodemailer; SMTP credential harvester",
-    "requesjs":            "Typosquat of request; data exfiltration 2020",
+_KNOWN_MALICIOUS: dict[str, tuple[set[str] | None, str]] = {
+    # Compromised specific releases of legitimate packages
+    "ua-parser-js": (
+        {"0.7.29", "0.8.0", "1.0.0"},
+        "CVE-2021-41265: crypto-miner / RAT injected in 0.7.29, 0.8.0, 1.0.0",
+    ),
+    "coa": (
+        {"2.0.3", "2.0.4"},
+        "Hijacked release chain; malicious 2.0.3/2.0.4 published Nov 2021",
+    ),
+    "rc": (
+        {"1.2.9"},
+        "Hijacked release chain; malicious 1.2.9 published Nov 2021",
+    ),
+    "colors": (
+        {"1.4.44-liberty-2"},
+        "Author-sabotaged 1.4.44-liberty-2; infinite loop DoS Jan 2022",
+    ),
+    "faker": (
+        {"6.6.6"},
+        "Author-sabotaged 6.6.6; intentionally broken Jan 2022",
+    ),
+    "node-ipc": (
+        {"10.1.1", "10.1.2", "10.1.3"},
+        "Author-sabotaged 10.1.1–10.1.3; geopolitical wiper Mar 2022",
+    ),
+    "event-stream": (
+        {"3.3.6"},
+        "Malicious maintainer added flatmap-stream dependency in 3.3.6 (2018)",
+    ),
+    "eslint-scope": (
+        {"3.7.2"},
+        "Compromised npm account; token-stealing payload in 3.7.2 (2018)",
+    ),
+    # Inherently malicious / typosquat packages
+    "event-source-polyfill": (None, "Malicious code injected 2022-12; crypto-miner payload"),
+    "peacenotwar":           (None, "Wiper payload embedded via node-ipc Mar 2022"),
+    "flatmap-stream":        (None, "Supply chain attack via event-stream; Bitcoin wallet theft 2018"),
+    "crossenv":              (None, "Typosquat of cross-env; installed crypto-miner"),
+    "crossvar":              (None, "Typosquat of cross-var; malicious payload"),
+    "loadyaml":              (None, "Typosquat of js-yaml; remote code execution"),
+    "mongoosse":             (None, "Typosquat of mongoose; data exfiltration"),
+    "babelcli":              (None, "Typosquat of babel-cli; crypto-miner"),
+    "discordjs":             (None, "Typosquat of discord.js; token stealer"),
+    "discord.js-selfbot-v13": (None, "Known RAT/token stealer for Discord bots"),
+    "loglib":                (None, "Typosquat of log4js; data exfiltration Feb 2023"),
+    "axios-proxy":           (None, "Typosquat of axios; HTTP traffic interception"),
+    "jest-runner-eslint-each": (None, "Typosquat; credential harvester 2023"),
+    "anoa-cli":              (None, "Malicious CLI exfiltrating SSH keys"),
+    "sheinv":                (None, "Crypto-stealer published 2022"),
+    "@0xengine/xmlrpc":      (None, "Supply chain compromise; crypto-miner May 2024"),
+    "pdf-to-office":         (None, "Malware dropper disguised as productivity tool 2024"),
+    "ethers-mew":            (None, "Typosquat of ethers; private key exfiltration"),
+    "ethereumjs-tx2":        (None, "Typosquat of ethereumjs-tx; key stealer"),
+    "nodemailer-js":         (None, "Typosquat of nodemailer; SMTP credential harvester"),
+    "requesjs":              (None, "Typosquat of request; data exfiltration 2020"),
 }
 
 
@@ -112,6 +138,10 @@ class SupplyChainCollector(BaseCollector):
 
     def collect(self, targets: list[str] | None = None) -> list[Finding]:
         local_ip = _local_ip()
+        if not self.scope.is_in_scope(local_ip):
+            self.log.warning("Local host %s not in scope; skipping supply chain", local_ip)
+            return []
+
         target = Target(host=local_ip, hostname=socket.gethostname())
 
         findings: list[Finding] = []
@@ -366,19 +396,24 @@ class SupplyChainCollector(BaseCollector):
 
     def _check_malicious(self, packages: dict[str, str], target: Target) -> list[Finding]:
         findings: list[Finding] = []
-        for name in packages:
-            if name in _KNOWN_MALICIOUS:
-                findings.append(self._stamp(Finding(
-                    module="supply_chain",
-                    target=target,
-                    category="supply-chain-attack",
-                    severity="critical",
-                    title=f"[Supply Chain] Known malicious package installed: {name}",
-                    evidence={
-                        "package": name,
-                        "installed_version": packages[name],
-                        "incident": _KNOWN_MALICIOUS[name],
-                        "source": "Lorikeet curated malicious package list",
-                    },
-                )))
+        for name, installed_ver in packages.items():
+            entry = _KNOWN_MALICIOUS.get(name)
+            if entry is None:
+                continue
+            bad_versions, incident = entry
+            if bad_versions is not None and installed_ver.lstrip("v") not in bad_versions:
+                continue
+            findings.append(self._stamp(Finding(
+                module="supply_chain",
+                target=target,
+                category="supply-chain-attack",
+                severity="critical",
+                title=f"[Supply Chain] Known malicious package installed: {name}",
+                evidence={
+                    "package": name,
+                    "installed_version": installed_ver,
+                    "incident": incident,
+                    "source": "Lorikeet curated malicious package list",
+                },
+            )))
         return findings
